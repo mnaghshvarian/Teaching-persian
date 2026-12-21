@@ -167,15 +167,20 @@ def phonemes_for(say: str) -> list[str]:
     return out
 
 
-def _trim(audio, sr: int):
-    """Cut the silence the voice leaves before and after a clause."""
+def _trim(audio, sr: int, keep_end: bool = False):
+    """Cut the silence the voice leaves before and after a clause. The last
+    syllable of a clause is said softly, with falling pitch, so silence is
+    judged against the clause's own loudness and a generous margin is kept:
+    a fixed threshold once cut «آرمید» to "ârd" and dropped «بود». The end of
+    a line (keep_end) isn't trimmed at all."""
     import numpy as np
 
     env = np.convolve(np.abs(audio), np.ones(220) / 220, mode="same")
-    loud = np.flatnonzero(env > 0.01)
+    loud = np.flatnonzero(env > max(0.002, 0.02 * float(env.max(initial=0))))
     if not len(loud):
         return audio
-    return audio[max(0, loud[0] - int(0.02 * sr)) : loud[-1] + int(0.04 * sr)]
+    end = len(audio) if keep_end else min(len(audio), loud[-1] + int(0.15 * sr))
+    return audio[max(0, loud[0] - int(0.03 * sr)) : end]
 
 
 def _sounds(ph: list[str]) -> int:
@@ -189,8 +194,8 @@ def speak(voice, ph: list[str], config):
     from piper import SynthesisConfig
 
     sr = voice.config.sample_rate
-    synth = lambda chunk, ls: _trim(np.asarray(voice.phoneme_ids_to_audio(voice.phonemes_to_ids(chunk), SynthesisConfig(
-        length_scale=ls, noise_scale=config.noise_scale, noise_w_scale=config.noise_w_scale)), dtype=np.float32), sr)
+    synth = lambda chunk, ls, last=False: _trim(np.asarray(voice.phoneme_ids_to_audio(voice.phonemes_to_ids(chunk), SynthesisConfig(
+        length_scale=ls, noise_scale=config.noise_scale, noise_w_scale=config.noise_w_scale)), dtype=np.float32), sr, keep_end=last)
 
     chunks, cur = [], []
     for p in ph:
@@ -210,10 +215,11 @@ def speak(voice, ph: list[str], config):
     pace = max(len(whole) / sr / max(1, _sounds(ph)), MIN_SOUND)
     parts = []
     for k, chunk in enumerate(chunks):
-        audio = synth(chunk, config.length_scale)
+        last = k == len(chunks) - 1
+        audio = synth(chunk, config.length_scale, last)
         want = _sounds(chunk) * pace
-        if len(audio) / sr < 0.9 * want:  # rushed: say it again, slower
-            audio = synth(chunk, config.length_scale * min(2.2, want / max(0.05, len(audio) / sr)))
+        if len(_trim(audio, sr)) / sr < 0.9 * want:  # rushed: say it again, slower
+            audio = synth(chunk, config.length_scale * min(2.2, want / max(0.05, len(_trim(audio, sr)) / sr)), last)
         parts.append(audio)
         if k < len(chunks) - 1:
             parts.append(np.zeros(int(PAUSE.get(chunk[-1], 0.3) * sr), np.float32))
@@ -265,8 +271,14 @@ class Judge:
         pcm16 = np.concatenate([np.zeros(3200, np.float32), pcm16, np.zeros(4800, np.float32)])
         segs, _ = self.model.transcribe(pcm16, language="fa", beam_size=beam, without_timestamps=True, condition_on_previous_text=False, max_new_tokens=min(120, 8 + 3 * len(fa)), vad_filter=False)
         heard = "".join(s.text for s in segs).strip()
-        target = self.norm(fa)
-        return difflib.SequenceMatcher(None, target, self.norm(heard)).ratio(), heard
+        target, got = self.norm(fa), self.norm(heard)
+        score = difflib.SequenceMatcher(None, target, got).ratio()
+        # the end of the line must be there: a clipped last word («آرمید» heard as
+        # "آرد") barely moves the whole-line score, so it is checked on its own
+        tail = target[-6:]
+        if len(target) > 12 and difflib.SequenceMatcher(None, tail, got[-len(tail):]).ratio() < 0.6:
+            score *= 0.8
+        return score, heard
 
 
 def main() -> None:
