@@ -1,6 +1,8 @@
 // Golestan's service worker: keeps the garden available offline.
 // Pages and code: served from the cache, refreshed in the background.
 // Recordings and fonts: from the cache once fetched.
+// The list of recordings (audio/index.json): the network first, so a remade
+// recording plays the first time the app opens after an update.
 // Shirin's AI (Anthropic) and the optional server API: always the network.
 
 const CACHE = "golestan-offline";
@@ -47,6 +49,11 @@ self.addEventListener("fetch", (event) => {
           return res;
         })
         .catch(() => null);
+      if (cached && url.pathname.endsWith("/audio/index.json")) {
+        // fresh when online (a few seconds at most), the saved copy when not
+        const fresh = await Promise.race([refresh, new Promise((r) => setTimeout(() => r(null), 4000))]);
+        return fresh || cached;
+      }
       if (cached) {
         if (!cacheFirst) event.waitUntil(refresh);
         return cached;
